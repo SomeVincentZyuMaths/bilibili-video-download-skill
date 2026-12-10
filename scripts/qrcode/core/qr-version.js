@@ -1,6 +1,6 @@
 const Utils = require('./qr-utils')
-const ECCode = require('./ec-code')
-const ECLevel = require('./ec-level')
+const ECCode = require('./error-correction-code')
+const ECLevel = require('./error-correction-level')
 const Mode = require('./qr-mode')
 const VersionCheck = require('./version-check')
 

@@ -1,4 +1,4 @@
-const ECLevel = require('./ec-level')
+const ECLevel = require('./error-correction-level')
 
 const EC_BLOCKS_TABLE = [
 // L  M  Q  H
