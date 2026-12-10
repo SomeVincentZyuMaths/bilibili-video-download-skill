@@ -1,5 +1,5 @@
-const Mode = require('./mode')
-const Utils = require('./utils')
+const Mode = require('./qr-mode')
+const Utils = require('./qr-utils')
 
 function KanjiData (data) {
   this.mode = Mode.KANJI

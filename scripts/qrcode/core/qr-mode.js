@@ -1,5 +1,5 @@
 const VersionCheck = require('./version-check')
-const Regex = require('./regex')
+const Regex = require('./mode-regex')
 
 /**
  * Numeric mode encodes data from the decimal digit set (0 - 9)

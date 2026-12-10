@@ -1,10 +1,10 @@
-const Mode = require('./mode')
-const NumericData = require('./numeric-data')
-const AlphanumericData = require('./alphanumeric-data')
-const ByteData = require('./byte-data')
-const KanjiData = require('./kanji-data')
-const Regex = require('./regex')
-const Utils = require('./utils')
+const Mode = require('./qr-mode')
+const NumericData = require('./numeric-segment')
+const AlphanumericData = require('./alphanumeric-segment')
+const ByteData = require('./byte-segment')
+const KanjiData = require('./kanji-segment')
+const Regex = require('./mode-regex')
+const Utils = require('./qr-utils')
 // Vendored for bilibili-video-download (byte-only path): dijkstrajs stub.
 // The auto mode-selection graph is never reached when callers pass byte segments.
 const dijkstra = require('../dijkstrajs')

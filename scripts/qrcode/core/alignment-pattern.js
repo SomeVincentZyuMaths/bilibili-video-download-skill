@@ -8,7 +8,7 @@
  * and their number depends on the symbol version.
  */
 
-const getSymbolSize = require('./utils').getSymbolSize
+const getSymbolSize = require('./qr-utils').getSymbolSize
 
 /**
  * Calculate the row/column coordinates of the center module of each alignment pattern

@@ -1,4 +1,4 @@
-const Polynomial = require('./polynomial')
+const Polynomial = require('./gf-poly')
 
 function ReedSolomonEncoder (degree) {
   this.genPoly = undefined

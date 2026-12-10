@@ -1,4 +1,4 @@
-const Mode = require('./mode')
+const Mode = require('./qr-mode')
 
 function ByteData (data) {
   this.mode = Mode.BYTE

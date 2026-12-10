@@ -1,7 +1,7 @@
-const Utils = require('./utils')
-const ECCode = require('./error-correction-code')
-const ECLevel = require('./error-correction-level')
-const Mode = require('./mode')
+const Utils = require('./qr-utils')
+const ECCode = require('./ec-code')
+const ECLevel = require('./ec-level')
+const Mode = require('./qr-mode')
 const VersionCheck = require('./version-check')
 
 // Generator polynomial used to encode version information

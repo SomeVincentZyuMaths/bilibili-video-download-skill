@@ -6,11 +6,11 @@
  * 只保留 byte 模式路径以避免 dijkstrajs 依赖；dijkstrajs/ 是空 stub。
  *
  * 用法：
- *   const { makeQR } = require('./qrcode');
+ *   const { makeQR } = require('./qr-core');
  *   const { size, data } = makeQR(text, 'M'); // data: Uint8Array，size*size，data[r*size+c]
  */
-const QRCodeCore = require('./core/qrcode');
-const Mode = require('./core/mode');
+const QRCodeCore = require('./core/qr-core');
+const Mode = require('./core/qr-mode');
 
 /**
  * 生成 QR 矩阵

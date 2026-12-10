@@ -1,4 +1,4 @@
-const getSymbolSize = require('./utils').getSymbolSize
+const getSymbolSize = require('./qr-utils').getSymbolSize
 const FINDER_PATTERN_SIZE = 7
 
 /**

@@ -1,4 +1,4 @@
-const Mode = require('./mode')
+const Mode = require('./qr-mode')
 
 /**
  * Array of characters available in alphanumeric mode

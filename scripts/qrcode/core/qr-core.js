@@ -1,16 +1,16 @@
-const Utils = require('./utils')
-const ECLevel = require('./error-correction-level')
+const Utils = require('./qr-utils')
+const ECLevel = require('./ec-level')
 const BitBuffer = require('./bit-buffer')
 const BitMatrix = require('./bit-matrix')
 const AlignmentPattern = require('./alignment-pattern')
 const FinderPattern = require('./finder-pattern')
 const MaskPattern = require('./mask-pattern')
-const ECCode = require('./error-correction-code')
-const ReedSolomonEncoder = require('./reed-solomon-encoder')
-const Version = require('./version')
+const ECCode = require('./ec-code')
+const ReedSolomonEncoder = require('./reed-solomon')
+const Version = require('./qr-version')
 const FormatInfo = require('./format-info')
-const Mode = require('./mode')
-const Segments = require('./segments')
+const Mode = require('./qr-mode')
+const Segments = require('./qr-segments')
 
 /**
  * QRCode for JavaScript
