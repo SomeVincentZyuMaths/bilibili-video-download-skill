@@ -7,8 +7,12 @@
  *
  * 选项:
  *   --out DIR      输出目录（默认当前目录）
- *   --qn N         期望清晰度上限（120|116|112|80|74|64|32|16），游客实际最高 80（1080P）
- *                  实际拿到什么取决于登录态与视频，脚本总是选可用列表中 <= 期望值的最高档
+ *   --qn N         期望清晰度上限（120|116|112|80|74|64|32|16）
+ *                  游客：MP4 模式最高 720P；登录后 MP4 最高 1080P，DASH 可到 4K（需大会员）
+ *   --danmaku      同时下载弹幕（XML）
+ *   --subtitle     同时下载 CC 字幕（SRT，需登录才可见字幕列表）
+ *   --login        扫码登录：生成二维码 PNG，打印绝对路径，轮询直至确认
+ *   --logout       清除已保存的登录凭据
  *   --probe        只查询元数据 / 可用清晰度，不写任何文件
  *   --force        覆盖已存在的文件
  *
@@ -17,25 +21,30 @@
  * 协议要点见 references/protocol.md：
  *   - WBI 签名（w_rid + wts），盐从 nav 接口的 wbi_img 取
  *   - buvid3/buvid4 设备指纹（/x/frontend/finger/spi）
- *   - DASH 取流（fnval=4048），视频/音频分开的 m4s，下载后用 ffmpeg 合流
- *   - 未登录游客只能拿到 360P/480P DASH 与 mp4（qn 阶梯会自动向下回退）
+ *   - 登录：passport 二维码 + poll，凭据存 ~/.bilibili-skill/credentials.json
+ *   - 弹幕：comment.bilibili.com/<cid>.xml（deflate）
+ *   - 字幕：/x/player/v2 的 subtitle.subtitles[].subtitle_url（json 转 SRT）
  */
 'use strict';
 
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const zlib = require('zlib');
 const http = require('http');
 const https = require('https');
+const qr = require('./qrcode');
 
 // ---- 常量 ----
 const API = 'https://api.bilibili.com';
+const PASSPORT = 'https://passport.bilibili.com';
 const WEB = 'https://www.bilibili.com/';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
   'Chrome/124.0.0.0 Safari/537.36';
-const SESSDATA = process.env.BILI_SESSDATA || ''; // 可选：设置后可拿 1080P+/4K
+const CRED_DIR = path.join(os.homedir(), '.bilibili-skill');
+const CRED_FILE = path.join(CRED_DIR, 'credentials.json');
 
 // WBI 重排映射表（官方文档固定值）
 const MIXIN_KEY_ENC_TAB = [
@@ -290,10 +299,47 @@ async function ensureBuvid() {
   return buvidCache;
 }
 
+// ---- 登录凭据管理 ----
+let envSessdata = process.env.BILI_SESSDATA || '';
+
+function loadCredentials() {
+  try {
+    const raw = fs.readFileSync(CRED_FILE, 'utf8');
+    const cred = JSON.parse(raw);
+    if (cred && cred.sessdata && cred.biliJct && cred.dedeUserId) return cred;
+  } catch (e) {
+    // 未登录
+  }
+  return null;
+}
+
+function saveCredentials(cred) {
+  fs.mkdirSync(CRED_DIR, { recursive: true });
+  fs.writeFileSync(CRED_FILE, JSON.stringify(cred, null, 2), { mode: 0o600 });
+}
+
+function clearCredentials() {
+  try {
+    fs.rmSync(CRED_FILE, { force: true });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 function buildCookie() {
   const parts = [];
-  if (SESSDATA) parts.push('SESSDATA=' + SESSDATA);
+  const cred = loadCredentials();
+  const sessdata = envSessdata || (cred && cred.sessdata) || '';
+  if (sessdata) parts.push('SESSDATA=' + sessdata);
+  if (cred && cred.biliJct) parts.push('bili_jct=' + cred.biliJct);
+  if (cred && cred.dedeUserId) parts.push('DedeUserID=' + cred.dedeUserId);
   return parts.join('; ');
+}
+
+function isLoggedIn() {
+  if (envSessdata) return true;
+  return loadCredentials() !== null;
 }
 
 async function cookieHeader() {
@@ -346,7 +392,9 @@ async function wbiGet(apiPath, params) {
 // 与官方算法等价：md5(sorted_query + mixinKey)
 function buildSignedQuery(params, mixinKey, wts) {
   const all = Object.assign({}, params, { wts });
-  const keys = Object.keys(all).sort();
+  const keys = Object.keys(all)
+    .filter((k) => all[k] !== undefined && all[k] !== null && all[k] !== '')
+    .sort();
   const chrFilter = /[!'()*]/g;
   const query = keys
     .map((k) => {
@@ -380,6 +428,233 @@ async function resolveShortLink(url) {
   }
   res.resume();
   throw new Error('无法解析 b23.tv 短链: HTTP ' + res.statusCode);
+}
+
+// ---- 二维码登录 ----
+// PNG 生成：QR 矩阵 -> 8-bit grayscale PNG（零依赖）
+function crc32(buf) {
+  if (!crc32.table) {
+    crc32.table = [];
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crc32.table[n] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (const b of buf) crc = crc32.table[(crc ^ b) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([len, body, crc]);
+}
+
+// 纯函数：QR 矩阵 -> PNG Buffer（scale 倍放大 + quiet 区）
+// matrix: { size, data } —— data[r*size+c] 为 1 表示黑模块（vendor qrcode 的 BitMatrix 布局）
+function qrMatrixToPng(matrix, scale = 8, quiet = 4) {
+  const n = matrix.size;
+  const dim = (n + quiet * 2) * scale;
+  const raw = [];
+  for (let y = 0; y < dim; y++) {
+    const row = [0]; // filter: none
+    const mr = Math.floor(y / scale) - quiet;
+    for (let x = 0; x < dim; x++) {
+      const mc = Math.floor(x / scale) - quiet;
+      const dark = mr >= 0 && mr < n && mc >= 0 && mc < n && matrix.data[mr * n + mc];
+      row.push(dark ? 0 : 255);
+    }
+    raw.push(Buffer.from(row));
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(dim, 0);
+  ihdr.writeUInt32BE(dim, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 0; // grayscale
+  return {
+    png: Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk('IHDR', ihdr),
+      pngChunk('IDAT', zlib.deflateSync(Buffer.concat(raw))),
+      pngChunk('IEND', Buffer.alloc(0)),
+    ]),
+    dim,
+  };
+}
+
+// 生成登录二维码 PNG 并保存，返回 { qrcodeKey, imagePath }
+async function generateLoginQr(outDir) {
+  const res = await fetchStream(PASSPORT + '/x/passport-login/web/qrcode/generate', {
+    headers: { Referer: WEB },
+  });
+  if (res.statusCode !== 200) {
+    res.resume();
+    throw new Error('二维码生成失败: HTTP ' + res.statusCode);
+  }
+  const body = await readJsonBody(res);
+  if (body.code !== 0) throw new Error('二维码生成失败: ' + body.message);
+  const { url: loginUrl, qrcode_key: qrcodeKey } = body.data;
+
+  const { size, data } = qr.makeQR(loginUrl, 'M');
+  const { png } = qrMatrixToPng({ size, data }, 8, 4);
+  fs.mkdirSync(outDir, { recursive: true });
+  const imagePath = path.join(outDir, 'bilibili-login-qr.png');
+  fs.writeFileSync(imagePath, png);
+  return { qrcodeKey, imagePath, loginUrl };
+}
+
+// 轮询扫码状态；成功时从 Set-Cookie 提取凭据
+async function pollLogin(qrcodeKey) {
+  const res = await fetchStream(
+    PASSPORT + '/x/passport-login/web/qrcode/poll?qrcode_key=' + qrcodeKey,
+    { headers: { Referer: WEB } }
+  );
+  if (res.statusCode !== 200) {
+    res.resume();
+    throw new Error('poll 失败: HTTP ' + res.statusCode);
+  }
+  const setCookies = res.headers['set-cookie'] || [];
+  res.resume();
+  const body = JSON.parse(
+    await new Promise((resolve, reject) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      res.on('error', reject);
+    })
+  );
+  const state = body.data && body.data.code;
+  if (state === 0) {
+    // 从 Set-Cookie 提取 SESSDATA / bili_jct / DedeUserID
+    const cred = { sessdata: '', biliJct: '', dedeUserId: '', savedAt: Date.now() };
+    for (const line of setCookies) {
+      let m = line.match(/SESSDATA=([^;]+)/);
+      if (m) cred.sessdata = decodeURIComponent(m[1]);
+      m = line.match(/bili_jct=([^;]+)/);
+      if (m) cred.biliJct = m[1];
+      m = line.match(/DedeUserID=([^;]+)/);
+      if (m) cred.dedeUserId = m[1];
+    }
+    if (!cred.sessdata) throw new Error('登录成功但未收到 SESSDATA cookie');
+    return { ok: true, cred };
+  }
+  return { ok: false, state, message: (body.data && body.data.message) || '' };
+}
+
+// 完整登录流程
+async function loginFlow() {
+  console.log('生成登录二维码...');
+  const { qrcodeKey, imagePath, loginUrl } = await generateLoginQr(process.cwd());
+  console.log('');
+  console.log('================================================');
+  console.log('请用哔哩哔哩 APP 扫描二维码并确认登录：');
+  console.log('');
+  console.log('  二维码图片: ' + path.resolve(imagePath));
+  console.log('  （也可在浏览器打开: ' + loginUrl.slice(0, 80) + '...）');
+  console.log('');
+  console.log('二维码 180 秒内有效，等待扫码中...');
+  console.log('================================================');
+  const deadline = Date.now() + 180 * 1000;
+  let lastState = -1;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    let result;
+    try {
+      result = await pollLogin(qrcodeKey);
+    } catch (e) {
+      process.stderr.write('poll 出错: ' + e.message + '，重试...\n');
+      continue;
+    }
+    if (result.ok) {
+      saveCredentials(result.cred);
+      console.log('登录成功！凭据已保存到 ' + CRED_FILE);
+      console.log('之后下载会自动带上登录态，可获取 1080P 等更高清晰度。');
+      return;
+    }
+    if (result.state === 86038) {
+      console.error('二维码已失效，请重新运行 --login。');
+      process.exit(1);
+    }
+    if (result.state === 86090 && lastState !== 86090) {
+      console.log('已扫码，请在手机上确认登录...');
+    }
+    lastState = result.state;
+  }
+  console.error('等待超时（180 秒），请重新运行 --login。');
+  process.exit(1);
+}
+
+// ---- 弹幕 ----
+// 下载实时弹幕 XML（deflate 压缩）
+async function fetchDanmakuXml(cid) {
+  const res = await fetchStream('https://comment.bilibili.com/' + cid + '.xml', {
+    headers: { Referer: WEB, 'Accept-Encoding': 'identity' },
+  });
+  if (res.statusCode !== 200) {
+    res.resume();
+    throw new Error('弹幕获取失败: HTTP ' + res.statusCode);
+  }
+  const chunks = [];
+  for await (const c of res) chunks.push(c);
+  const raw = Buffer.concat(chunks);
+  // 接口返回 deflate 压缩；依次尝试 inflate / inflateRaw / 原文
+  let xml;
+  try {
+    xml = zlib.inflateSync(raw).toString('utf8');
+  } catch (e1) {
+    try {
+      xml = zlib.inflateRawSync(raw).toString('utf8');
+    } catch (e2) {
+      xml = raw.toString('utf8');
+      if (!xml.includes('<i>')) throw new Error('弹幕内容既非 deflate 也非 XML');
+    }
+  }
+  return xml;
+}
+
+// 纯函数：从弹幕 XML 统计条数（供校验）
+function countDanmaku(xml) {
+  return (xml.match(/<d /g) || []).length;
+}
+
+// ---- CC 字幕 ----
+// 从 player/v2 拿字幕列表（游客返回空数组；需要登录）
+async function fetchSubtitleList(bvid, cid) {
+  const body = await wbiGet('/x/player/wbi/v2', { bvid, cid });
+  if (body.code !== 0) {
+    throw new Error('player/v2 code=' + body.code + ' ' + (body.message || ''));
+  }
+  const sub = (body.data && body.data.subtitle) || {};
+  return sub.subtitles || [];
+}
+
+// 纯函数：字幕 json（subtitle_url 的 json body）转 SRT
+function subtitleJsonToSrt(json) {
+  const body = json && json.body;
+  if (!Array.isArray(body)) throw new Error('字幕 json 无 body 数组');
+  const fmt = (ms) => {
+    const h = Math.floor(ms / 3600000);
+    const m = Math.floor((ms % 3600000) / 60000);
+    const s = Math.floor((ms % 60000) / 1000);
+    const msec = Math.floor(ms % 1000);
+    return (
+      String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' +
+      String(s).padStart(2, '0') + ',' + String(msec).padStart(3, '0')
+    );
+  };
+  const lines = [];
+  body.forEach((item, i) => {
+    lines.push(String(i + 1));
+    lines.push(fmt(item.from * 1000) + ' --> ' + fmt(item.to * 1000));
+    lines.push(String(item.content || '').trim());
+    lines.push('');
+  });
+  return lines.join('\n');
 }
 
 // ---- 视频 API ----
@@ -443,6 +718,11 @@ function selectVideoStream(data, qn) {
   // 同档优先 avc（兼容性最好），其次 hevc
   const byCodec = (codecs) => pool.find((v) => (v.codecs || '').toLowerCase().startsWith(codecs));
   const picked = byCodec('avc') || byCodec('hev') || byCodec('av01') || pool[0];
+  // 音轨：普通 aac 音轨按 id 最大（码率最高）选；flac/dolby 不自动取（兼容性）
+  let audio = null;
+  if (Array.isArray(dash.audio) && dash.audio.length > 0) {
+    audio = dash.audio.slice().sort((a, b) => (b.id || 0) - (a.id || 0))[0];
+  }
   return {
     type: 'dash-video',
     url: picked.baseUrl || picked.base_url,
@@ -453,7 +733,20 @@ function selectVideoStream(data, qn) {
     height: picked.height,
     bandwidth: picked.bandwidth,
     mimeType: picked.mimeType || picked.mime_type || 'video/mp4',
+    audioUrl: audio ? (audio.baseUrl || audio.base_url) : null,
+    audioBandwidth: audio ? audio.bandwidth : 0,
+    audioCodecs: audio ? audio.codecs : null,
   };
+}
+
+// 纯函数：DASH 选流结果摘要（供测试与日志）
+function describePicked(picked) {
+  if (!picked) return 'none';
+  if (picked.type === 'durl') return 'durl qn=' + picked.qn + ' ' + (picked.format || '');
+  return (
+    'dash qn=' + picked.qn + ' ' + (picked.codecs || '') +
+    (picked.audioUrl ? ' +audio(' + (picked.audioCodecs || 'aac') + ')' : ' NO-AUDIO')
+  );
 }
 
 // 检测充电专属/试看
@@ -542,23 +835,51 @@ async function main() {
         '',
         '选项:',
         '  --out DIR    输出目录（默认当前目录）',
-        '  --qn N       期望清晰度（120|116|112|80|74|64|32|16），默认 80',
+        '  --qn N       期望清晰度（120|116|112|80|74|64|32|16），默认 64',
+        '  --danmaku    同时下载弹幕（XML）',
+        '  --subtitle   同时下载 CC 字幕（SRT，字幕列表需登录才可见）',
         '  --probe      只查询元数据与可用清晰度，不下载',
         '  --force      覆盖已存在的文件',
         '',
-        '环境变量 BILI_SESSDATA: 可选，设置后可获取 1080P+/4K 等高清晰度',
+        '登录:',
+        '  --login      扫码登录（生成二维码 PNG，打印绝对路径，APP 扫码确认）',
+        '  --logout     清除已保存的登录凭据',
+        '',
+        '环境变量 BILI_SESSDATA: 可直接注入会话（优先于保存的凭据）',
       ].join('\n')
     );
     process.exit(0);
   }
 
+  // 无参数登录模式：--login 可单独运行
+  if (argv.includes('--logout')) {
+    if (clearCredentials()) {
+      console.log('已清除登录凭据: ' + CRED_FILE);
+    } else {
+      console.log('没有已保存的凭据。');
+    }
+    process.exit(0);
+  }
+  if (argv.includes('--login')) {
+    const rest = argv.filter((a) => a !== '--login');
+    if (rest.length === 0) {
+      await loginFlow();
+      process.exit(0);
+    }
+    // 带视频 id 的 --login：先登录再继续下载
+    await loginFlow();
+  }
+
   const input = argv[0];
-  const opts = { out: process.cwd(), qn: 80, probe: false, force: false };
+  const opts = { out: process.cwd(), qn: 64, probe: false, force: false, danmaku: false, subtitle: false };
   for (let i = 1; i < argv.length; i++) {
     if (argv[i] === '--out') opts.out = argv[++i];
-    else if (argv[i] === '--qn') opts.qn = parseInt(argv[++i], 10) || 80;
+    else if (argv[i] === '--qn') opts.qn = parseInt(argv[++i], 10) || 64;
     else if (argv[i] === '--probe') opts.probe = true;
     else if (argv[i] === '--force') opts.force = true;
+    else if (argv[i] === '--danmaku') opts.danmaku = true;
+    else if (argv[i] === '--subtitle') opts.subtitle = true;
+    else if (argv[i] === '--login') { /* 已处理 */ }
   }
 
   // 1. 解析 id（可能是短链）
@@ -624,30 +945,39 @@ async function main() {
     console.log('      如需其他分P，请用 cid 参数：node bilibili_fetch.cjs ' + bvid + ' --cid ' + pages[1].cid);
   }
 
-  // 3. 取流 —— 先试 MP4 模式（自带音轨、单文件可播），拿到 480P 以下才升级 DASH
-  process.stderr.write('获取播放地址（qn=' + opts.qn + '，mp4 优先）...\n');
-  let playdata = await fetchPlayurl(bvid, cid, opts.qn, 'mp4');
-
-  if (isPreview(playdata)) {
-    console.error('该视频是充电专属/试看内容，游客无法获取完整流。跳过下载。');
-    process.exit(1);
-  }
-
-  const acceptQn = playdata.accept_quality || [];
-  console.log('可用清晰度: ' + acceptQn.map((q) => (QN_NAME[q] || q) + '(' + q + ')').join(', '));
-
-  let picked = selectVideoStream(playdata, opts.qn);
-  // MP4 模式画质不达标（或没有 durl）且用户要的清晰度更高 -> 升级 DASH 分轨
-  const mp4TooLow =
-    !picked || (picked.qn || 0) < Math.min(opts.qn, 64); // 游客 MP4 实测最高 720(qn64)
-  if (mp4TooLow && opts.qn >= 64) {
-    process.stderr.write('MP4 画质不足，改用 DASH 模式...\n');
+  // 3. 取流策略：
+  //    - qn <= 64：MP4 模式优先（单文件自带音轨，直接可播）
+  //    - qn > 64 或 MP4 画质不达标：DASH 分轨（登录可到 1080P+/4K），ffmpeg 自动合流
+  const wantsHigh = opts.qn > 64;
+  let playdata;
+  let picked;
+  if (wantsHigh) {
+    process.stderr.write('获取播放地址（qn=' + opts.qn + '，DASH 模式）...\n');
     playdata = await fetchPlayurl(bvid, cid, opts.qn, 'dash');
     if (isPreview(playdata)) {
-      console.error('该视频是充电专属/试看内容，游客无法获取完整流。跳过下载。');
+      console.error('该视频是充电专属/试看内容，无法获取完整流。跳过下载。');
       process.exit(1);
     }
     picked = selectVideoStream(playdata, opts.qn);
+  } else {
+    process.stderr.write('获取播放地址（qn=' + opts.qn + '，mp4 优先）...\n');
+    playdata = await fetchPlayurl(bvid, cid, opts.qn, 'mp4');
+    if (isPreview(playdata)) {
+      console.error('该视频是充电专属/试看内容，无法获取完整流。跳过下载。');
+      process.exit(1);
+    }
+    picked = selectVideoStream(playdata, opts.qn);
+    // MP4 画质不达标（低于期望）且用户可接受 DASH -> 升级
+    const mp4TooLow = !picked || (picked.qn || 0) < Math.min(opts.qn, 64);
+    if (mp4TooLow && opts.qn >= 64) {
+      process.stderr.write('MP4 画质不足，改用 DASH 模式...\n');
+      playdata = await fetchPlayurl(bvid, cid, opts.qn, 'dash');
+      if (isPreview(playdata)) {
+        console.error('该视频是充电专属/试看内容，无法获取完整流。跳过下载。');
+        process.exit(1);
+      }
+      picked = selectVideoStream(playdata, opts.qn);
+    }
   }
   if (!picked || !picked.url) {
     console.error('无法选出可用的视频流（playurl 响应缺少 dash/durl）。');
@@ -661,8 +991,35 @@ async function main() {
       (picked.codecs ? ' ' + picked.codecs : '') +
       (picked.bandwidth ? ' ~' + Math.round(picked.bandwidth / 1000) + ' kbps' : '')
   );
+  if (picked.type === 'dash-video') {
+    console.log(picked.audioUrl
+      ? '形式: DASH 分轨（视频+音频），ffmpeg ' + ((await findFfmpeg()) ? '已检测到，将自动合流' : '未安装，将保留两个分轨文件')
+      : '形式: DASH 仅画面流（该视频无可用音轨）');
+  } else {
+    console.log('形式: MP4 单文件（自带音轨）');
+  }
+  if (picked.qn < opts.qn && playdata.accept_quality && playdata.accept_quality.length) {
+    console.log('提示: 期望 ' + (QN_NAME[opts.qn] || opts.qn) + '，实际拿到 ' + qnLabel + '（受登录态/大会员/视频源限制）');
+  }
 
-  // 4. 下载
+  // 4. 字幕列表（probe 也显示，方便决策）
+  let subtitleList = [];
+  if (opts.subtitle) {
+    try {
+      subtitleList = await fetchSubtitleList(bvid, cid);
+      if (subtitleList.length === 0) {
+        console.log('字幕: 该视频无 CC 字幕（或需要登录后才能看到字幕列表）');
+      } else {
+        console.log(
+          '字幕: ' + subtitleList.map((s) => (s.lan_doc || s.lan) + (s.ai_status ? '(AI)' : '')).join(', ')
+        );
+      }
+    } catch (e) {
+      console.log('字幕列表获取失败: ' + e.message);
+    }
+  }
+
+  // 5. 下载
   if (opts.probe) {
     console.log('校验: probe 模式，不下载');
     process.exit(0);
@@ -676,25 +1033,114 @@ async function main() {
   if (fs.existsSync(dest) && !opts.force) {
     console.log('文件已存在，跳过: ' + dest);
     console.log('校验: skipped');
-    process.exit(0);
+  } else if (picked.type === 'durl') {
+    process.stderr.write('下载到 ' + dest + ' ...\n');
+    const dl = await downloadToFile(picked.url, dest, { Referer: WEB });
+    const fd = fs.openSync(dest, 'r');
+    const first = Buffer.alloc(Math.min(16, dl.size));
+    fs.readSync(fd, first, 0, first.length, 0);
+    fs.closeSync(fd);
+    console.log('校验: ' + sniffVideo(first) + ' / ' + fmtSize(dl.size));
+    console.log('输出: ' + dest);
+  } else if (picked.audioUrl) {
+    // DASH 分轨：下载视频 + 音频，ffmpeg 存在则自动合流，否则保留两个文件
+    const ffmpeg = await findFfmpeg();
+    const tmpVideo = dest + '.v.m4s';
+    const tmpAudio = dest + '.a.m4s';
+    process.stderr.write('下载视频轨（' + (QN_NAME[picked.qn] || picked.qn) + '）...\n');
+    await downloadToFile(picked.url, tmpVideo, { Referer: WEB });
+    process.stderr.write('下载音频轨（' + (picked.audioCodecs || 'aac') + '）...\n');
+    await downloadToFile(picked.audioUrl, tmpAudio, { Referer: WEB });
+    if (ffmpeg) {
+      process.stderr.write('ffmpeg 合流中...\n');
+      const ok = await ffmpegMerge(ffmpeg, tmpVideo, tmpAudio, dest);
+      if (ok) {
+        const size = fs.statSync(dest).size;
+        console.log('校验: mp4 (dash merged) / ' + fmtSize(size));
+        console.log('输出: ' + dest);
+        fs.rmSync(tmpVideo, { force: true });
+        fs.rmSync(tmpAudio, { force: true });
+      } else {
+        console.error('ffmpeg 合流失败（退出码非 0），保留分轨文件：');
+        console.log('输出(视频轨): ' + tmpVideo);
+        console.log('输出(音频轨): ' + tmpAudio);
+      }
+    } else {
+      console.log('校验: 下载完成但未找到 ffmpeg，无法自动合流。');
+      console.log('输出(视频轨): ' + tmpVideo);
+      console.log('输出(音频轨): ' + tmpAudio);
+      console.log('手动合流: ffmpeg -i "' + path.basename(tmpVideo) + '" -i "' + path.basename(tmpAudio) + '" -c copy "' + path.basename(dest) + '"');
+    }
+  } else {
+    // 无音轨的 DASH（少见）：只下画面
+    process.stderr.write('下载到 ' + dest + ' ...\n');
+    const dl = await downloadToFile(picked.url, dest, { Referer: WEB });
+    console.log('校验: ' + fmtSize(dl.size) + '（无音轨流）');
+    console.log('输出: ' + dest);
   }
 
-  process.stderr.write('下载到 ' + dest + ' ...\n');
-  let first = Buffer.alloc(0);
-  const dl = await downloadToFile(picked.url, dest, {
-    Referer: WEB,
-  });
-  // 嗅探文件头
-  const fd = fs.openSync(dest, 'r');
-  first = Buffer.alloc(Math.min(16, dl.size));
-  fs.readSync(fd, first, 0, first.length, 0);
-  fs.closeSync(fd);
-  console.log('校验: ' + sniffVideo(first) + ' / ' + fmtSize(dl.size));
-  console.log('输出: ' + dest);
-  if (picked.type === 'dash-video') {
-    console.log('注意: DASH 分轨流，此文件只含画面无音轨。需要有声视频时：设置 BILI_SESSDATA 环境变量（登录后 MP4 模式可拿 720P+），或自行 ffmpeg 合流 dash.audio。');
+  // 6. 弹幕
+  if (opts.danmaku) {
+    process.stderr.write('下载弹幕（cid=' + cid + '）...\n');
+    try {
+      const xml = await fetchDanmakuXml(cid);
+      const dmPath = path.join(outDir, safeTitle + '.danmaku.xml');
+      fs.writeFileSync(dmPath, xml);
+      console.log('弹幕: ' + countDanmaku(xml) + ' 条 → ' + dmPath);
+    } catch (e) {
+      console.error('弹幕下载失败: ' + e.message);
+    }
+  }
+
+  // 7. 字幕
+  if (opts.subtitle && subtitleList.length > 0) {
+    for (const sub of subtitleList) {
+      try {
+        process.stderr.write('下载字幕 ' + (sub.lan_doc || sub.lan) + '...\n');
+        const subRes = await fetchStream(sub.subtitle_url, { headers: { Referer: WEB } });
+        if (subRes.statusCode !== 200) {
+          subRes.resume();
+          console.error('字幕下载失败: HTTP ' + subRes.statusCode);
+          continue;
+        }
+        const chunks = [];
+        for await (const c of subRes) chunks.push(c);
+        const json = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const srt = subtitleJsonToSrt(json);
+        const lanTag = (sub.lan || 'sub').replace(/[^a-zA-Z0-9_-]/g, '');
+        const srtPath = path.join(outDir, safeTitle + '.' + lanTag + '.srt');
+        fs.writeFileSync(srtPath, '\ufeff' + srt, 'utf8'); // BOM 便于播放器识别 UTF-8
+        console.log('字幕: ' + (sub.lan_doc || sub.lan) + (sub.ai_status ? '(AI 生成)' : '') + ' → ' + srtPath);
+      } catch (e) {
+        console.error('字幕下载失败 (' + (sub.lan_doc || sub.lan) + '): ' + e.message);
+      }
+    }
   }
   process.exit(0);
+}
+
+// ---- ffmpeg 合流 ----
+// 检测 PATH 里的 ffmpeg
+async function findFfmpeg() {
+  const { execFile } = require('child_process');
+  return new Promise((resolve) => {
+    execFile('ffmpeg', ['-version'], { timeout: 10000 }, (err) => {
+      resolve(err ? null : 'ffmpeg');
+    });
+  });
+}
+
+// ffmpeg -i video -i audio -c copy out（流复制，不重编码）
+function ffmpegMerge(ffmpeg, videoPath, audioPath, destPath) {
+  const { execFile } = require('child_process');
+  return new Promise((resolve) => {
+    execFile(
+      ffmpeg,
+      ['-y', '-i', videoPath, '-i', audioPath, '-c', 'copy', '-movflags', '+faststart', destPath],
+      { timeout: 600000, maxBuffer: 10 * 1024 * 1024 },
+      (err) => resolve(!err)
+    );
+  });
 }
 
 // ---- exports（供测试用）----
@@ -709,8 +1155,19 @@ module.exports = {
   buildSignedQuery,
   sanitizeFilename,
   selectVideoStream,
+  describePicked,
   isPreview,
   sniffVideo,
+  qrMatrixToPng,
+  fetchDanmakuXml,
+  countDanmaku,
+  subtitleJsonToSrt,
+  loadCredentials,
+  saveCredentials,
+  clearCredentials,
+  isLoggedIn,
+  findFfmpeg,
+  ffmpegMerge,
   MIXIN_KEY_ENC_TAB,
 };
 

@@ -1,7 +1,8 @@
 # B站 weapi / playurl 协议要点
 
-以下常量与行为在 `scripts/bilibili_fetch.cjs` 中已实测跑通（游客态单曲元数据、720P MP4 带音轨下载）。
-接口非官方，仅用于个人用途；不要用于批量抓取或绕过付费/会员限制。
+以下常量与行为在 `scripts/bilibili_fetch.cjs` 中已实测跑通（游客单曲元数据、720P MP4 带音轨下载；
+登录态 1080P+ DASH 合流、弹幕、CC 字幕、二维码登录）。接口非官方，仅用于个人用途；
+不要用于批量抓取或绕过付费/会员限制。
 
 参考：bilibili-API collect（docs/video/videostream_url.md、docs/misc/sign/wbi.md）。
 
@@ -43,6 +44,26 @@
 - 编码：`tmp = (MAX_AID | aid) ^ XOR`，从低位到高位 base58 出 9 个字符填进 `BV1__________`（位置 3..11），再交换位置 3↔9、4↔7。
 - 解码：交换回 3↔9、4↔7，去掉 `BV1` 前缀，base58 解码后 `(dec ^ XOR) & MASK`。
 - 注意解码**不需要**替换首字符为 `1` 或 `F` —— 直接从索引 3（即去掉 `BV1`）开始解即可。实测对照：`BV1GJ411x7h7 ↔ av80433022`。
+
+## 二维码生成（scripts/qrcode/，vendor）
+
+自研 QR 编码器在 version≥7 的**版本信息**上踩过两个坑（手机扫不出、且无任何报错），最终
+vendor 了 qrcode@1.5.4 的 core（MIT，Kazuhiko Arase/Ryan Day），只保留 byte 模式路径绕开
+dijkstrajs 依赖（`dijkstrajs/` 是空 stub）。
+
+若将来要改 QR 相关代码，记住实测结论：
+
+1. **版本信息（v≥7）没有 XOR 掩码**：`verInfo = (version << 12) | BCH余位`（生成多项式
+   `0x1f25`）。异或掩码是格式信息（`0x5412`）才有的，版本信息没有。
+2. **版本信息位序**：bit i（LSB first）→ 右上块 `(row=floor(i/3), col=size-11+i%3)`，
+   左下块为转置 `(col_row 互换)`。
+3. **暗模块 (size-8, 8) 是黑（1）**，不是白。
+4. 格式信息 ECC 位型不是 0/1/2/3：**L=01, M=00, Q=11, H=10**。
+5. 验证方式：与上游 qrcode 包 `create()` 的矩阵逐模块 diff（tests 里有），**自解码一致
+   不代表正确** —— 自家的写读对称 bug 会自我抵消。
+
+另：B 站登录 URL 全部字符落在 byte 模式（含小写与符号），byte-only 不损失任何内容；
+上游库对"纯字母数字"内容会自动选 alphanumeric 模式，那是为了省空间，不是正确性问题。
 
 ## b23.tv 短链
 
@@ -95,10 +116,56 @@
 | `code=-404` | BV 号打错或视频已删 |
 | 下载 0 字节但 200 | 通常直链 CDN 异常 → 换 `backup_url` 重试 |
 
+## 登录（二维码扫码）
+
+| 端点 | 说明 |
+| --- | --- |
+| `GET passport.bilibili.com/x/passport-login/web/qrcode/generate` | 返回 `{ url, qrcode_key }`；**在 passport 域，不是 api 域**（api 走 404） |
+| `GET passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=...` | data.code：`86101` 未扫码 / `86090` 已扫未确认 / `86038` 二维码失效 / `0` 成功 |
+
+- `url` 是登录页链接（~120 字节），编码成 QR PNG 给用户扫；有效期 180 秒。
+- 成功时**凭据在 Set-Cookie 响应头里**（不在 JSON body）：`SESSDATA`（URL 编码需 decode）、
+  `bili_jct`、`DedeUserID`。三者都要存。
+- 轮询间隔 2s 足够；失效（86038）就重新 generate，不要复用 key。
+- 凭据存 `~/.bilibili-skill/credentials.json`（0600），后续请求拼
+  `SESSDATA=..; bili_jct=..; DedeUserID=..`。env `BILI_SESSDATA` 优先于文件。
+
+## 登录态画质实测（2026-12-10，大会员账号）
+
+| 模式 | 登录后实际可得 |
+| --- | --- |
+| MP4（`fnval=1, platform=html5`） | **仍只有 720P**（qn=64）—— accept 列表显示 112/80 但 durl 只给 64/16。**登录不提升 MP4 上限** |
+| DASH（`fnval=4048, platform=pc`） | 1080P+（qn=112）✔、1080P60 需更高级会员；4K(120)/HDR(125)/杜比(126) 需大会员+对应 fnval 位 |
+
+结论：>720P 必须走 DASH 分轨。视频轨+音频轨（`dash.audio` 按 id 最大取）下载后用
+`ffmpeg -i v -i a -c copy -movflags +faststart out.mp4` 合流（流复制不重编码）。
+
+### 大坑：undefined 参数污染 WBI 签名
+
+`fetchPlayurl` 里 `high_quality: isMp4 ? 1 : undefined` 曾把字符串 `"undefined"` 签进 query，
+服务端回 **`-400 请求错误`** 且无任何提示。`buildSignedQuery` 必须过滤 `undefined/null/''`。
+
+## 弹幕
+
+- `GET comment.bilibili.com/<cid>.xml` —— 无需登录、无需签名。
+- 返回 **zlib deflate** 压缩的 XML：先 `inflateSync`，失败再 `inflateRawSync`，再失败按原文。
+- `<d p="时间,类型,字号,颜色,发送时间戳,池,发送者hash,dmid">内容</d>`；实时池上限 ~1200 条
+  （`maxlimit` 字段），历史弹幕要登录走 protobuf 接口（本 skill 不做）。
+- 直存 XML 即可（可被弹幕转换器/播放器读取）。
+
+## CC 字幕
+
+- 列表：`GET /x/player/wbi/v2?bvid=..&cid=..`（WBI 签名）。**游客 `subtitles` 恒为空数组**
+  （`need_login_subtitle: true`）—— 想要字幕必须先登录。
+- 每项 `{ lan, lan_doc, ai_status, subtitle_url }`；`subtitle_url` 指向一个 JSON：
+  `{ body: [{ from, to, content }] }`，`from/to` 是**秒**（float），转 SRT 时 ×1000。
+- SRT 输出加 UTF-8 BOM，语言代码做文件后缀（`zh-Hans` → 清洗成 `zh-Hans`）。
+- AI 字幕（`ai_status: 1`）质量参差，文件名里标注 `(AI)` 供用户甄别。
+
 ## BILI_SESSDATA（可选）
 
-设置环境变量后脚本会带上 `SESSDATA=<value>` Cookie：
+设置环境变量后脚本会带上 `SESSDATA=<value>` Cookie（优先于凭据文件）：
 
-- 1080P（qn=80）在 MP4 模式也可用，1080P+/4K 需要**大会员**账号。
+- DASH 模式可拿 1080P+；4K/HDR/杜比需大会员。
 - 拿不到的档会自然向下回退，不需要按账号类型分支处理。
 - 只用于个人下载；不要伪造他人登录态。
